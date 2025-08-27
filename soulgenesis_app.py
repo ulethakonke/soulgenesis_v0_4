@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import datasets, transforms
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Dataset
 import numpy as np
 from PIL import Image
 import matplotlib.pyplot as plt
@@ -37,11 +37,6 @@ st.markdown("""
         padding: 1rem;
         border-radius: 10px;
         margin: 0.5rem 0;
-    }
-    .reconstruction-container {
-        display: flex;
-        justify-content: space-around;
-        margin: 2rem 0;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -84,17 +79,74 @@ class SoulGenesisHolo(nn.Module):
         recon = self.decoder(seed)
         return recon, seed
 
+# Simple dataset for demo (no download needed)
+class SimpleDigitDataset(Dataset):
+    def __init__(self, num_samples=1000):
+        self.num_samples = num_samples
+        self.data = self._generate_digits()
+        
+    def _generate_digits(self):
+        # Create simple digit-like patterns
+        digits = []
+        for i in range(self.num_samples):
+            # Create a simple 28x28 pattern that looks like a digit
+            img = np.zeros((28, 28), dtype=np.float32)
+            
+            # Different patterns for different "digits"
+            digit_type = i % 10
+            if digit_type == 0:  # Circle
+                y, x = np.ogrid[-14:14, -14:14]
+                mask = x*x + y*y <= 100
+                img[mask] = 1.0
+            elif digit_type == 1:  # Vertical line
+                img[7:21, 13:15] = 1.0
+            elif digit_type == 2:  # Horizontal line
+                img[13:15, 7:21] = 1.0
+            elif digit_type == 3:  # Cross
+                img[7:21, 13:15] = 1.0
+                img[13:15, 7:21] = 1.0
+            elif digit_type == 4:  # Square
+                img[7:21, 7:21] = 1.0
+            elif digit_type == 5:  # Diamond
+                for i in range(28):
+                    for j in range(28):
+                        if abs(i-14) + abs(j-14) < 8:
+                            img[i, j] = 1.0
+            elif digit_type == 6:  # Triangle
+                for i in range(28):
+                    for j in range(28):
+                        if i >= 7 and i <= 21 and j >= (7 + (i-7)//2) and j <= (21 - (i-7)//2):
+                            img[i, j] = 1.0
+            elif digit_type == 7:  # Plus
+                img[10:18, 13:15] = 1.0
+                img[13:15, 10:18] = 1.0
+            elif digit_type == 8:  # Two circles
+                y, x = np.ogrid[-14:14, -14:14]
+                mask1 = (x+7)**2 + (y+7)**2 <= 25
+                mask2 = (x-7)**2 + (y-7)**2 <= 25
+                img[mask1 | mask2] = 1.0
+            else:  # Random pattern
+                img[5:23, 5:23] = np.random.rand(18, 18) > 0.7
+            
+            digits.append(img)
+        
+        return torch.tensor(digits).unsqueeze(1)  # Add channel dimension
+    
+    def __len__(self):
+        return self.num_samples
+    
+    def __getitem__(self, idx):
+        return self.data[idx], idx % 10  # Return image and "label"
+
 # Training function
-def train_model(model, train_loader, val_loader, epochs, lr, device):
+def train_model(model, train_loader, epochs, lr, device):
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-6)
     train_losses = []
-    val_losses = []
     
     progress_bar = st.progress(0)
     status_text = st.empty()
     
     for epoch in range(epochs):
-        # Training
         model.train()
         train_loss = 0.0
         for imgs, _ in train_loader:
@@ -109,24 +161,11 @@ def train_model(model, train_loader, val_loader, epochs, lr, device):
         train_loss /= len(train_loader.dataset)
         train_losses.append(train_loss)
         
-        # Validation
-        model.eval()
-        val_loss = 0.0
-        with torch.no_grad():
-            for imgs, _ in val_loader:
-                imgs = imgs.to(device)
-                recon, _ = model(imgs)
-                val_loss += F.l1_loss(recon, imgs, reduction='sum').item()
-        
-        val_loss /= len(val_loader.dataset)
-        val_losses.append(val_loss)
-        
-        # Update progress
         progress = (epoch + 1) / epochs
         progress_bar.progress(progress)
-        status_text.text(f"Epoch {epoch+1}/{epochs} - Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}")
+        status_text.text(f"Epoch {epoch+1}/{epochs} - Loss: {train_loss:.4f}")
     
-    return train_losses, val_losses
+    return train_losses
 
 # Main app
 def main():
@@ -134,30 +173,22 @@ def main():
     
     st.sidebar.header("Configuration")
     soul_dim = st.sidebar.slider("Soul Seed Dimension", 20, 200, 100)
-    epochs = st.sidebar.slider("Training Epochs", 1, 20, 5)
-    batch_size = st.sidebar.slider("Batch Size", 32, 256, 128)
+    epochs = st.sidebar.slider("Training Epochs", 1, 10, 3)
+    batch_size = st.sidebar.slider("Batch Size", 16, 64, 32)
     learning_rate = st.sidebar.slider("Learning Rate", 1e-4, 1e-2, 1e-3, format="%.4f")
+    num_samples = st.sidebar.slider("Training Samples", 100, 1000, 500)
     
     # Device selection
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    if device == "cuda":
-        st.sidebar.success("GPU detected! Using CUDA acceleration")
-    else:
-        st.sidebar.warning("Using CPU - training will be slower")
+    device = "cpu"  # Streamlit Cloud typically uses CPU
+    st.sidebar.info(f"Using {device.upper()} - Training may take a few minutes")
     
-    # Load MNIST data
-    @st.cache_data
-    def load_data():
-        transform = transforms.Compose([transforms.ToTensor()])
-        ds = datasets.MNIST(root="./data", train=True, download=True, transform=transform)
-        val_size = 1000
-        train_size = 5000  # Smaller dataset for faster training
-        train_ds, val_ds = random_split(ds, [train_size, val_size])
-        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
-        return train_loader, val_loader
+    # Create simple dataset (no download needed)
+    @st.cache_resource
+    def create_dataset(num_samples):
+        return SimpleDigitDataset(num_samples=num_samples)
     
-    train_loader, val_loader = load_data()
+    dataset = create_dataset(num_samples)
+    train_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
     
     # Initialize model
     model = SoulGenesisHolo(soul_dim=soul_dim).to(device)
@@ -188,12 +219,11 @@ def main():
         st.markdown('<div class="sub-header">Training Progress</div>', unsafe_allow_html=True)
         
         with st.spinner("Training the holographic compressor..."):
-            train_losses, val_losses = train_model(model, train_loader, val_loader, epochs, learning_rate, device)
+            train_losses = train_model(model, train_loader, epochs, learning_rate, device)
         
         # Plot training progress
         fig, ax = plt.subplots(figsize=(10, 4))
-        ax.plot(train_losses, label='Training Loss', marker='o')
-        ax.plot(val_losses, label='Validation Loss', marker='s')
+        ax.plot(train_losses, label='Training Loss', marker='o', color='#6c5ce7')
         ax.set_xlabel('Epoch')
         ax.set_ylabel('L1 Loss')
         ax.set_title('Training Progress')
@@ -208,27 +238,37 @@ def main():
         model.eval()
         test_samples = []
         with torch.no_grad():
-            for imgs, labels in val_loader:
+            for imgs, labels in train_loader:
                 imgs = imgs.to(device)
-                recon, seeds = model(imgs[:8])
-                test_samples.append((imgs.cpu(), recon.cpu(), seeds.cpu(), labels[:8]))
+                recon, seeds = model(imgs[:6])
+                test_samples.append((imgs.cpu(), recon.cpu(), seeds.cpu(), labels[:6]))
                 if len(test_samples) >= 1:
                     break
         
         if test_samples:
             imgs, recons, seeds, labels = test_samples[0]
             
-            # Display samples
-            cols = st.columns(4)
-            for i in range(min(4, len(imgs))):
+            # Display samples in columns
+            cols = st.columns(6)
+            for i in range(min(6, len(imgs))):
                 with cols[i]:
-                    st.image(imgs[i].numpy().squeeze(), caption=f"Original {labels[i].item()}", use_column_width=True)
-                    st.image(recons[i].numpy().squeeze(), caption=f"Reconstructed", use_column_width=True)
+                    # Original
+                    fig_orig, ax_orig = plt.subplots(figsize=(2, 2))
+                    ax_orig.imshow(imgs[i].numpy().squeeze(), cmap='gray')
+                    ax_orig.axis('off')
+                    ax_orig.set_title(f'Original {labels[i].item()}')
+                    st.pyplot(fig_orig)
                     
-                    # Show soul seed stats
+                    # Reconstructed
+                    fig_recon, ax_recon = plt.subplots(figsize=(2, 2))
+                    ax_recon.imshow(recons[i].numpy().squeeze(), cmap='gray')
+                    ax_recon.axis('off')
+                    ax_recon.set_title('Reconstructed')
+                    st.pyplot(fig_recon)
+                    
+                    # Show some seed values
                     seed_data = seeds[i].numpy()
-                    st.metric("Seed Mean", f"{seed_data.mean():.3f}")
-                    st.metric("Seed Std", f"{seed_data.std():.3f}")
+                    st.caption(f"Seed: [{seed_data[0]:.2f}, {seed_data[1]:.2f}, ...]")
             
             # Show compression success
             avg_loss = F.l1_loss(recons, imgs).item()
